@@ -1,0 +1,29 @@
+{
+  "name": "mybill",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n api,web,https -c green,blue,magenta \"node server/index.mjs\" \"vite --config web/vite.config.ts\" \"node server/lan-https.mjs\"",
+    "start": "node server/index.mjs",
+    "test": "node --test shared/bill.test.mjs server/privacy.test.mjs",
+    "build": "vite build --config web/vite.config.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.8.1",
+    "express": "^4.21.2",
+    "pdf-lib": "^1.17.1",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@tanstack/react-query": "^5.62.8",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.28.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.6"
+  }
+}
