@@ -68,7 +68,6 @@ export function LoginPage() {
           {mode === "create" ? en.haveAccount : en.newAccount}
         </button>
         {error ? <p className="error">{error}</p> : null}
-        <InstallCard />
       </section>
     </main>
   );
@@ -562,8 +561,10 @@ export function BillDetailPage() {
   const { id = "" } = useParams();
   const { business } = useSession();
   const [doc, setDoc] = useState<any>(null);
-  useEffect(() => { api(`/api/documents/${id}`).then((result) => setDoc(result.document)); }, [id]);
-  if (!doc) return null;
+  const [missing, setMissing] = useState(false);
+  useEffect(() => { api(`/api/documents/${id}`).then((result) => setDoc(result.document)).catch(() => setMissing(true)); }, [id]);
+  if (missing) return <p className="muted">This bill could not be opened.</p>;
+  if (!doc) return <p className="muted">Opening bill…</p>;
   const biz = business || doc.business || { name: "" };
   return <ShareView doc={{ ...doc.payload, ...doc, business: undefined }} business={biz} layout={doc.layout} shareToken={doc.publicToken} synced />;
 }
@@ -627,7 +628,6 @@ export function ProfilePage() {
         {family.invites?.filter((invite: any) => invite.status === "invited").map((invite: any) => <button key={invite.id} className="btn-line" type="button" onClick={async () => { await api("/api/family/accept", { method: "POST", body: JSON.stringify({ memberId: invite.id }) }); setFamily(await api("/api/family")); }}>{en.accept} {invite.fromMobile}</button>)}
       </div>
       {business ? <p className="muted">Business link /b/{business.id}</p> : null}
-      <InstallCard />
       <button className="btn-ghost" type="button" onClick={async () => { const data = await api("/api/me/export"); downloadText("mybill-export.json", JSON.stringify(data, null, 2)); }}>{en.exportData}</button>
       <button className="btn-ghost" type="button" onClick={async () => { await api("/api/me", { method: "DELETE" }); setToken(""); navigate("/login"); }}>{en.deleteAccount}</button>
       <button className="btn-ghost" type="button" onClick={async () => { await api("/api/auth/logout", { method: "POST" }); setToken(""); navigate("/login"); }}>{en.logout}</button>
@@ -765,6 +765,17 @@ export function AdminPage() {
   );
 }
 
+const SAVE_ERRORS: Record<string, string> = {
+  amount_required: "Enter an amount, then save.",
+  item_name_required: "Give each item a name.",
+  items_required: "Add an item, or enter an amount.",
+  invalid_line: "Check the quantity and rate.",
+  negative_total: "The total cannot be negative.",
+  invalid_freight: "Check the freight and advance.",
+  not_found: "This business could not be found. Go home and try again.",
+  request_failed: "Could not save. Try again.",
+};
+
 function BillSaver({ children, docType, amount, customerName, note, paymentMode, items, transport, title, amountPaise }: any) {
   const { business } = useSession();
   const navigate = useNavigate();
@@ -772,13 +783,30 @@ function BillSaver({ children, docType, amount, customerName, note, paymentMode,
   const [saving, setSaving] = useState(false);
   const layouts = useLayouts();
   async function save() {
-    if (!business || saving) return;
+    if (saving) return;
+    if (!business) {
+      setError("Add your business before saving a bill.");
+      return;
+    }
+    const paise = amountPaise ?? rupeesToPaise(amount);
+    const namedItems = (items || []).filter((item: { name?: string }) => String(item.name || "").trim());
+    if (docType === "itemised_bill" && (items || []).some((item: { name?: string }) => !String(item.name || "").trim())) {
+      setError(SAVE_ERRORS.item_name_required);
+      return;
+    }
+    if (docType !== "transport_note" && docType !== "itemised_bill" && !paise) {
+      setError(SAVE_ERRORS.amount_required);
+      return;
+    }
+    if (docType === "itemised_bill" && !namedItems.length) {
+      setError(SAVE_ERRORS.items_required);
+      return;
+    }
     setSaving(true);
     setError("");
     const family = docType === "transport_note" ? "bilty" : "bill";
     const layout = layouts.find((item: any) => item.family === family)?.document || defaultLayout(family, business.type);
-    const key = crypto.randomUUID();
-    const paise = amountPaise ?? rupeesToPaise(amount);
+    const key = crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const body = { businessId: business.id, docType, amountPaise: paise, customerName, note, paymentMode, items, transport, title, idempotencyKey: key, layoutSnapshot: layout };
     try {
       if (isForcedOffline()) {
@@ -793,16 +821,21 @@ function BillSaver({ children, docType, amount, customerName, note, paymentMode,
       else if (err instanceof TypeError) {
         await queueBill({ idempotencyKey: key, body, status: "waiting", createdAt: new Date().toISOString(), amountPaise: paise, title: title || en.createBill, docType });
         navigate(`/local/${key}`);
-      } else setError(err instanceof ApiError ? err.code : "request_failed");
+      } else {
+        const code = err instanceof ApiError ? err.code : "request_failed";
+        setError(SAVE_ERRORS[code] || "Could not save. Try again.");
+      }
     } finally {
       setSaving(false);
     }
   }
   return (
-    <section className="stack">
-      {children}
-      <button className="btn-primary action-main" type="button" onClick={save} disabled={saving}>{en.save}</button>
-      {error ? <p className="error">{error}</p> : null}
+    <section className="composer">
+      <div className="composer-body stack">{children}</div>
+      <div className="composer-bar">
+        {error ? <p className="error">{error}</p> : null}
+        <button className="btn-primary action-main" type="button" onClick={save} disabled={saving}>{saving ? "Saving…" : en.save}</button>
+      </div>
     </section>
   );
 }
