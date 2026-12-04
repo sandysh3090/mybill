@@ -214,6 +214,32 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
   token TEXT PRIMARY KEY,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS orders (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL,
+  customer_user_id TEXT,
+  customer_name TEXT NOT NULL,
+  customer_mobile TEXT NOT NULL,
+  location TEXT,
+  preference TEXT NOT NULL,
+  number TEXT NOT NULL,
+  status TEXT NOT NULL,
+  customer_note TEXT,
+  shop_note TEXT,
+  document_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_lines (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  quantity REAL NOT NULL,
+  unit TEXT
+);
+CREATE INDEX IF NOT EXISTS orders_business ON orders (business_id, created_at);
+CREATE INDEX IF NOT EXISTS orders_customer ON orders (customer_user_id);
 `;
 
 export function nowIso() {

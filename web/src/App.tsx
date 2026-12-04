@@ -13,6 +13,8 @@ import {
   CustomerHome,
   DocsPage,
   LocalBillPage,
+  OrderDetailPage,
+  OrdersPage,
   LoginPage,
   LookPage,
   Onboarding,
@@ -104,6 +106,8 @@ function Authed() {
             <Route path="/bills" element={<BillsPage />} />
             <Route path="/wallet" element={<CustomerHome />} />
             <Route path="/documents" element={<DocsPage />} />
+            <Route path="/orders" element={<OrdersPage />} />
+            <Route path="/orders/:id" element={<OrderDetailPage />} />
             <Route path="/plans" element={<PlansPage />} />
             <Route path="/profile" element={<ProfilePage />} />
             <Route path="/wallet/:id" element={<WalletRoute />} />
@@ -113,7 +117,7 @@ function Authed() {
           <nav className="nav">
             <NavLink to="/" end className={({ isActive }) => isActive ? "on" : ""}>{en.home}</NavLink>
             <NavLink to={merchant ? "/bills" : "/wallet"} className={({ isActive }) => isActive ? "on" : ""}>{merchant ? en.bills : en.myBills}</NavLink>
-            <NavLink to={merchant ? "/documents" : "/search"} className={({ isActive }) => isActive ? "on" : ""}>{merchant ? en.documents : en.search}</NavLink>
+            <NavLink to="/orders" className={({ isActive }) => isActive ? "on" : ""}>{en.orders}</NavLink>
             <NavLink to="/profile" className={({ isActive }) => isActive ? "on" : ""}>{en.profile}</NavLink>
           </nav>
         </div>

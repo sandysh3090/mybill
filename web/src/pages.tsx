@@ -256,6 +256,11 @@ export function MerchantHome() {
   const { business, user } = useSession();
   const docs = useDocs();
   const local = useLocal();
+  const [waiting, setWaiting] = useState(0);
+  useEffect(() => {
+    if (!business) return;
+    api<{ orders: any[] }>(`/api/orders?businessId=${business.id}`).then((result) => setWaiting(result.orders.filter((order) => order.status === "open").length)).catch(() => undefined);
+  }, [business]);
   const sub = user.subscription;
   const days = sub?.status === "trialing" ? Math.max(0, Math.ceil((new Date(sub.trial_ends_at).getTime() - Date.now()) / 86400000)) : null;
   return (
@@ -271,6 +276,7 @@ export function MerchantHome() {
           <div className="between"><span>{docs.today.count === 1 ? "1 bill" : `${docs.today.count || 0} bills`}</span><SyncState count={local.length} /></div>
         </div>
         <Link className="btn-primary action-main" to="/new">{en.createBill}</Link>
+        {waiting ? <Link to="/orders">{waiting === 1 ? "1 order request" : `${waiting} order requests`}</Link> : null}
         <InstallCard />
         <div className="grid-2">
           <Link className="btn-line" to="/quick">{en.quickBill}</Link>
@@ -461,15 +467,24 @@ export function ScanPage() {
 
 export function BiltyPage() {
   const { business } = useSession();
+  const [params] = useSearchParams();
+  const orderId = params.get("order") || "";
   const [title, setTitle] = useState(BILTY_TITLES[0]);
   const [form, setForm] = useState({ consignor: "", consignee: "", from: "", to: "", vehicleNumber: "", driverName: "", goods: "", quantity: "", freight: "", advance: "" });
+  useEffect(() => {
+    if (!orderId) return;
+    api<{ order: any }>(`/api/orders/${orderId}`).then(({ order }) => {
+      const goods = order.lines.length ? order.lines.map((line: any) => `${line.quantity}${line.unit ? ` ${line.unit}` : ""} ${line.name}`).join(", ") : order.customerNote || "";
+      setForm((current) => ({ ...current, consignee: order.customerName, to: order.location || "", goods }));
+    }).catch(() => undefined);
+  }, [orderId]);
   const transport = {
     ...form,
     freightPaise: rupeesToPaise(form.freight),
     advancePaise: rupeesToPaise(form.advance),
   };
   return (
-    <BillSaver docType="transport_note" amount={form.freight || "0"} customerName="" note="" paymentMode="" items={[]} transport={transport} title={title}>
+    <BillSaver docType="transport_note" amount={form.freight || "0"} customerName={form.consignee} note="" paymentMode="" items={[]} transport={transport} title={title} orderId={orderId}>
       <h1 className="screen-title">{en.createBilty}</h1>
       <div className="chips">{BILTY_TITLES.map((item) => <button type="button" key={item} className={item === title ? "chip on" : "chip"} onClick={() => setTitle(item)}>{item}</button>)}</div>
       {([
@@ -615,6 +630,8 @@ export function ProfilePage() {
       <h1 className="screen-title">{user.name || en.profile}</h1>
       <p className="muted">+91 {user.mobile}{user.email ? ` · ${user.email}` : ""}</p>
       <button className="btn-dark" type="button" onClick={() => switchTo(user.context.mode === "customer" ? "merchant" : "customer")}>{user.context.mode === "customer" ? en.switchToMerchant : en.switchToCustomer}</button>
+      {user.context.mode === "merchant" && business ? <Link className="btn-line" to="/documents">{en.documents}</Link> : null}
+      <Link className="btn-line" to="/search">{en.search}</Link>
       {user.businesses.length ? <Link className="btn-line" to="/look">{en.myBillLook}</Link> : null}
       <Link className="btn-line" to="/plans">{en.plansTitle}</Link>
       <button className="btn-ghost" type="button" onClick={() => { setForcedOffline(!offline); setOffline(!offline); }}>{offline ? en.backOnline : en.offlinePractice}</button>
@@ -674,6 +691,148 @@ export function BillsPage() {
     <section className="stack">
       <h1 className="screen-title">{en.bills}</h1>
       {docs.documents.map((doc) => <DocLink key={doc.id} doc={doc} />)}
+    </section>
+  );
+}
+
+const ORDER_STATUS: Record<string, string> = {
+  open: "Waiting for the shop",
+  accepted: "Accepted",
+  rejected: "Rejected",
+  delivered: "Delivered",
+  picked_up: "Picked up",
+  billed: "Bill saved",
+};
+
+export function OrdersPage() {
+  const { user, business } = useSession();
+  const merchant = user.context.mode === "merchant" && business;
+  const [orders, setOrders] = useState<any[]>([]);
+  const [q, setQ] = useState("");
+  const [shops, setShops] = useState<any[]>([]);
+  const [searched, setSearched] = useState(false);
+  const [copied, setCopied] = useState(false);
+  function load() {
+    const path = merchant ? `/api/orders?businessId=${business.id}` : "/api/orders?mine=1";
+    api<{ orders: any[] }>(path).then((result) => setOrders(result.orders)).catch(() => setOrders([]));
+  }
+  useEffect(load, [merchant, business?.id]);
+  useEffect(() => {
+    if (merchant || q.trim().length < 2) { setShops([]); setSearched(false); return; }
+    const timer = window.setTimeout(() => {
+      api<{ businesses: any[] }>(`/api/businesses/search?q=${encodeURIComponent(q.trim())}`).then((result) => { setShops(result.businesses); setSearched(true); }).catch(() => { setShops([]); setSearched(true); });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [q, merchant]);
+  async function copyLink() {
+    if (!business) return;
+    await navigator.clipboard.writeText(`${window.location.origin}/b/${business.id}`);
+    setCopied(true);
+  }
+  return (
+    <section className="stack">
+      <div className="between"><h1 className="screen-title">{en.orders}</h1></div>
+      {merchant ? <button className="btn-line" type="button" onClick={copyLink}>{copied ? en.orderLinkCopied : en.copyOrderLink}</button> : (
+        <label className="field"><span>{en.findShop}</span><input value={q} onChange={(event) => setQ(event.target.value)} placeholder="Sharma Kirana Store" /></label>
+      )}
+      {shops.length ? shops.map((shop) => (
+        <Link className="row-card" key={shop.id} to={`/b/${shop.id}`}>
+          <span>{shop.name}<br /><span className="muted">{shop.address || shop.type}</span></span>
+        </Link>
+      )) : searched && !merchant ? <p className="muted">{en.shopMissing}</p> : null}
+      <div className="list">
+        {orders.map((order) => (
+          <Link className="row-card" key={order.id} to={`/orders/${order.id}`}>
+            <span>{merchant ? order.customerName : order.business?.name}<br /><span className="muted">{order.preference === "pickup" ? en.pickup : en.delivery}{order.lines.length ? ` · ${order.lines.length} items` : order.customerNote ? ` · ${en.orderNote}` : ""}</span></span>
+            <strong>{ORDER_STATUS[order.status] || order.status}</strong>
+          </Link>
+        ))}
+      </div>
+      {!orders.length ? <p className="muted">{en.noOrders}</p> : null}
+    </section>
+  );
+}
+
+export function OrderDetailPage() {
+  const { id = "" } = useParams();
+  const { user, business } = useSession();
+  const [order, setOrder] = useState<any>(null);
+  const [missing, setMissing] = useState(false);
+  const [shopNote, setShopNote] = useState("");
+  const [amount, setAmount] = useState("");
+  const [payment, setPayment] = useState("Cash");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const merchant = Boolean(order && business && order.businessId === business.id && user.context.mode === "merchant");
+  function load() {
+    api<{ order: any }>(`/api/orders/${id}`).then((result) => { setOrder(result.order); setShopNote(result.order.shopNote || ""); }).catch(() => setMissing(true));
+  }
+  useEffect(load, [id]);
+  async function patch(body: object) {
+    setError("");
+    const result = await api<{ order: any }>(`/api/orders/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+    setOrder(result.order);
+  }
+  async function createBill() {
+    setError("");
+    const paise = rupeesToPaise(amount);
+    if (!paise) { setError("Enter an amount, then save."); return; }
+    setSaving(true);
+    try {
+      const result = await api<any>(`/api/orders/${id}/bill`, { method: "POST", body: JSON.stringify({ amountPaise: paise, paymentMode: payment === "Udhaar" ? "Udhaar" : payment }) });
+      setOrder(result.order);
+    } catch (err) {
+      setError(err instanceof TypeError ? en.orderNeedsConnection : "Could not save. Try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+  if (missing) return <p className="muted">This order could not be opened.</p>;
+  if (!order) return <p className="muted">Opening order…</p>;
+  const phone = merchant ? order.customerMobile : order.business?.mobile;
+  const ready = order.status === "delivered" || order.status === "picked_up";
+  const transporter = order.business?.type === "transporter";
+  return (
+    <section className="stack">
+      <h1 className="screen-title">{order.number}</h1>
+      <p className="muted">{ORDER_STATUS[order.status]}</p>
+      <div className="card stack">
+        <strong>{merchant ? order.customerName : order.business?.name}</strong>
+        <span>{order.preference === "pickup" ? en.pickup : en.delivery}</span>
+        {order.location ? <span>{order.location}</span> : null}
+        {phone ? <a className="btn-line" href={`tel:+91${phone}`}>{en.call} {phone}</a> : null}
+      </div>
+      {order.customerNote ? <div className="card stack"><span className="tiny">{en.orderNote}</span><p>{order.customerNote}</p></div> : null}
+      <div className="list">
+        {order.lines.map((line: any) => <div className="between card" key={line.id}><span>{line.name}</span><strong>{line.quantity} {line.unit}</strong></div>)}
+      </div>
+      {merchant && (order.status === "open" || order.status === "accepted") ? (
+        <label className="field"><span>Shop note</span><input value={shopNote} onChange={(event) => setShopNote(event.target.value)} onBlur={() => patch({ shopNote })} /></label>
+      ) : order.shopNote ? <p className="muted">{order.shopNote}</p> : null}
+      {merchant && order.status === "open" ? (
+        <div className="grid-2">
+          <button className="btn-primary" type="button" onClick={() => patch({ status: "accepted" })}>{en.accept}</button>
+          <button className="btn-ghost" type="button" onClick={() => patch({ status: "rejected" })}>{en.reject}</button>
+        </div>
+      ) : null}
+      {merchant && order.status === "accepted" ? (
+        <div className="grid-2">
+          <button className="btn-primary" type="button" onClick={() => patch({ status: "delivered" })}>{en.delivered}</button>
+          <button className="btn-line" type="button" onClick={() => patch({ status: "picked_up" })}>{en.pickedUp}</button>
+        </div>
+      ) : null}
+      {merchant && ready && !transporter ? (
+        <div className="card stack">
+          <label className="field"><span>{en.amount}</span><input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="500" /></label>
+          <div className="chips">
+            {["Cash", "UPI", "Udhaar"].map((item) => <button type="button" key={item} className={payment === item ? "chip on" : "chip"} onClick={() => setPayment(item)}>{item === "Udhaar" ? en.udhaar : item}</button>)}
+          </div>
+          {error ? <p className="error">{error}</p> : null}
+          <button className="btn-primary" type="button" onClick={createBill} disabled={saving}>{saving ? "Saving…" : en.createBill}</button>
+        </div>
+      ) : null}
+      {merchant && ready && transporter ? <Link className="btn-primary" to={`/bilty?order=${order.id}`}>{en.createBilty}</Link> : null}
+      {merchant && order.documentId ? <Link className="btn-line" to={`/bill/${order.documentId}`}>{en.bills}</Link> : null}
     </section>
   );
 }
@@ -738,10 +897,82 @@ export function PublicBillPage() {
 
 export function PublicBusinessPage() {
   const { token: businessId = "" } = useParams();
-  const [view, setView] = useState<any>(null);
-  useEffect(() => { api(`/api/public/business/${businessId}`).then(setView).catch(() => setView({ name: "Business" })); }, [businessId]);
-  if (!view) return null;
-  return <main className="app-bg"><section className="auth"><div className="tiny">{view.type}</div><h1>{view.name}</h1><p className="muted">Bills from this business arrive as links. Scanning this code does not create a bill.</p></section></main>;
+  const [view, setView] = useState<any>(undefined);
+  const [lines, setLines] = useState([{ name: "", quantity: "", unit: "kg" }]);
+  const [name, setName] = useState("");
+  const [mobile, setMobile] = useState("");
+  const [location, setLocation] = useState("");
+  const [preference, setPreference] = useState<"delivery" | "pickup">("delivery");
+  const [note, setNote] = useState("");
+  const [sent, setSent] = useState<any>(null);
+  const [error, setError] = useState("");
+  const [sending, setSending] = useState(false);
+  useEffect(() => { api(`/api/public/business/${businessId}`).then(setView).catch(() => setView(null)); }, [businessId]);
+  useEffect(() => {
+    if (!token()) return;
+    api<any>("/api/me").then((me) => { setName(me.name || ""); setMobile(me.mobile || ""); }).catch(() => undefined);
+  }, []);
+  async function send(event: FormEvent) {
+    event.preventDefault();
+    setError("");
+    const filled = lines.filter((line) => line.name.trim()).map((line) => ({ name: line.name.trim(), quantity: Number(line.quantity), unit: line.unit.trim() }));
+    if (!filled.length && !note.trim()) { setError("Add an item, or write the order note."); return; }
+    setSending(true);
+    try {
+      const result = await api<any>(`/api/public/business/${businessId}/orders`, { method: "POST", body: JSON.stringify({ customerName: name, customerMobile: mobile, location, preference, customerNote: note, lines: filled }) });
+      setSent(result.order);
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : "";
+      setError(code === "invalid_mobile" ? "Enter a 10-digit mobile number." : code === "name_required" ? "Enter your name." : code === "order_required" ? "Add an item, or write the order note." : "Could not send the order. Try again.");
+    } finally {
+      setSending(false);
+    }
+  }
+  if (view === undefined) return <main className="app-bg" />;
+  if (!view) return <main className="app-bg"><section className="auth"><p className="muted">This shop could not be opened.</p></section></main>;
+  return (
+    <main className="app-bg">
+      <section className="auth stack">
+        <div className="tiny">{view.type}</div>
+        <h1>{view.name}</h1>
+        {view.address ? <p className="muted">{view.address}</p> : null}
+        {view.mobile ? <a className="btn-line" href={`tel:+91${view.mobile}`}>{en.call} {view.mobile}</a> : null}
+        {sent ? (
+          <div className="card stack">
+            <strong>{en.sentTo} {view.name}</strong>
+            <p className="muted">{sent.number}</p>
+            {sent.customerNote ? <p>{sent.customerNote}</p> : null}
+            {sent.lines.map((line: any) => <div key={line.id} className="between"><span>{line.name}</span><span>{line.quantity} {line.unit}</span></div>)}
+          </div>
+        ) : (
+          <form className="stack" onSubmit={send}>
+            <h2>{en.placeOrder}</h2>
+            <label className="field"><span>{en.orderNote}</span><textarea value={note} onChange={(event) => setNote(event.target.value)} placeholder={en.orderNoteHint} /></label>
+            <p className="muted">{en.orAddItems}</p>
+            {lines.map((line, index) => (
+              <div className="stack" key={index}>
+                <input placeholder={en.items} value={line.name} onChange={(event) => setLines(lines.map((item, i) => i === index ? { ...item, name: event.target.value } : item))} />
+                <div className="grid-2">
+                  <input placeholder={en.qty} inputMode="decimal" value={line.quantity} onChange={(event) => setLines(lines.map((item, i) => i === index ? { ...item, quantity: event.target.value } : item))} />
+                  <input placeholder="kg" value={line.unit} onChange={(event) => setLines(lines.map((item, i) => i === index ? { ...item, unit: event.target.value } : item))} />
+                </div>
+              </div>
+            ))}
+            <button className="btn-ghost" type="button" onClick={() => setLines([...lines, { name: "", quantity: "", unit: "kg" }])}>{en.addItem}</button>
+            <label className="field"><span>{en.nameLabel}</span><input value={name} onChange={(event) => setName(event.target.value)} /></label>
+            <label className="field"><span>{en.phoneLabel}</span><input value={mobile} inputMode="numeric" onChange={(event) => setMobile(event.target.value)} /></label>
+            <label className="field"><span>{en.location}</span><input value={location} onChange={(event) => setLocation(event.target.value)} placeholder="Lane 3, near Hanuman mandir" /></label>
+            <div className="chips">
+              <button type="button" className={preference === "delivery" ? "chip on" : "chip"} onClick={() => setPreference("delivery")}>{en.delivery}</button>
+              <button type="button" className={preference === "pickup" ? "chip on" : "chip"} onClick={() => setPreference("pickup")}>{en.pickup}</button>
+            </div>
+            {error ? <p className="error">{error}</p> : null}
+            <button className="btn-primary" type="submit" disabled={sending}>{sending ? "Sending…" : en.sendOrder}</button>
+          </form>
+        )}
+      </section>
+    </main>
+  );
 }
 
 export function AdminPage() {
@@ -776,7 +1007,7 @@ const SAVE_ERRORS: Record<string, string> = {
   request_failed: "Could not save. Try again.",
 };
 
-function BillSaver({ children, docType, amount, customerName, note, paymentMode, items, transport, title, amountPaise }: any) {
+function BillSaver({ children, docType, amount, customerName, note, paymentMode, items, transport, title, amountPaise, orderId }: any) {
   const { business } = useSession();
   const navigate = useNavigate();
   const [error, setError] = useState("");
@@ -806,15 +1037,17 @@ function BillSaver({ children, docType, amount, customerName, note, paymentMode,
     setError("");
     const family = docType === "transport_note" ? "bilty" : "bill";
     const layout = layouts.find((item: any) => item.family === family)?.document || defaultLayout(family, business.type);
-    const key = crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const key = orderId ? `order:${orderId}` : crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const body = { businessId: business.id, docType, amountPaise: paise, customerName, note, paymentMode, items, transport, title, idempotencyKey: key, layoutSnapshot: layout };
     try {
       if (isForcedOffline()) {
+        if (orderId) { setError(en.orderNeedsConnection); return; }
         await queueBill({ idempotencyKey: key, body, status: "waiting", createdAt: new Date().toISOString(), amountPaise: paise, title: title || en.createBill, docType });
         navigate(`/local/${key}`);
         return;
       }
       const result = await api<any>("/api/documents", { method: "POST", body: JSON.stringify(body) });
+      if (orderId) await api(`/api/orders/${orderId}/link`, { method: "POST", body: JSON.stringify({ documentId: result.document.id }) });
       navigate(`/bill/${result.document.id}`);
     } catch (err) {
       if (err instanceof ApiError && err.code === "subscription_required") navigate("/plans");

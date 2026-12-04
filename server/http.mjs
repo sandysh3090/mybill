@@ -85,7 +85,7 @@ function usage(db, userId, clock = new Date()) {
 function nextNumber(db, businessId, kind) {
   db.prepare("INSERT INTO counters (business_id, kind, n) VALUES (?, ?, 0) ON CONFLICT(business_id, kind) DO NOTHING").run(businessId, kind);
   const row = db.prepare("UPDATE counters SET n = n + 1 WHERE business_id = ? AND kind = ? RETURNING n").get(businessId, kind);
-  const prefix = kind === "bilty" ? "LR" : "BILL";
+  const prefix = kind === "bilty" ? "LR" : kind === "order" ? "ORD" : "BILL";
   return `${prefix}-${String(row.n).padStart(6, "0")}`;
 }
 
@@ -162,6 +162,7 @@ export function createApp(db, { clock } = {}) {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(userId, mobile, email || null, name, hashPassword(password), stamp, JSON.stringify({ mode: "customer" }), stamp);
     const user = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
     audit(db, userId, "register", mobile);
+    attachOrdersForMobile(db, user);
     res.status(201).json(openSession(db, user));
   });
 
@@ -177,6 +178,7 @@ export function createApp(db, { clock } = {}) {
       return fail(res, 401, "invalid_login");
     }
     audit(db, user.id, "login", mobile);
+    attachOrdersForMobile(db, user);
     res.json(openSession(db, user));
   });
 
@@ -456,7 +458,81 @@ export function createApp(db, { clock } = {}) {
   app.get("/api/public/business/:token", (req, res) => {
     const business = db.prepare("SELECT * FROM businesses WHERE id = ?").get(req.params.token);
     if (!business) return fail(res, 404, "not_found");
-    res.json({ name: business.name, type: business.type });
+    res.json({ name: business.name, type: business.type, mobile: business.mobile || "", address: business.address || "" });
+  });
+
+  app.post("/api/public/business/:token/orders", (req, res) => {
+    const business = db.prepare("SELECT * FROM businesses WHERE id = ?").get(req.params.token);
+    if (!business) return fail(res, 404, "not_found");
+    const result = placeOrder(db, business, req.body, optionalUser(db, req));
+    if (result.error) return fail(res, result.status, result.error);
+    res.status(result.created ? 201 : 200).json({ order: result.order, created: result.created });
+  });
+
+  app.get("/api/businesses/search", (req, res) => {
+    const user = requireUser(db, req, res);
+    if (!user) return;
+    const q = String(req.query.q || "").trim().replace(/[%_]/g, "");
+    if (q.length < 2) return res.json({ businesses: [] });
+    const rows = db.prepare("SELECT id, name, type, mobile, address FROM businesses WHERE name LIKE ? COLLATE NOCASE ORDER BY name LIMIT 8").all(`%${q}%`);
+    res.json({ businesses: rows.map((row) => ({ id: row.id, name: row.name, type: row.type, mobile: row.mobile || "", address: row.address || "" })) });
+  });
+
+  app.get("/api/orders", (req, res) => {
+    const user = requireUser(db, req, res);
+    if (!user) return;
+    if (String(req.query.mine || "") === "1") {
+      const rows = db.prepare("SELECT * FROM orders WHERE customer_user_id = ? ORDER BY updated_at DESC").all(user.id);
+      return res.json({ orders: rows.map((order) => presentOrder(db, order)) });
+    }
+    const business = businessFor(db, user.id, req.query.businessId);
+    if (!business) return fail(res, 404, "not_found");
+    const rows = db.prepare("SELECT * FROM orders WHERE business_id = ? ORDER BY updated_at DESC").all(business.id);
+    res.json({ orders: rows.map((order) => presentOrder(db, order)) });
+  });
+
+  app.get("/api/orders/:orderId", (req, res) => {
+    const user = requireUser(db, req, res);
+    if (!user) return;
+    const order = orderForUser(db, user, req.params.orderId);
+    if (!order) return fail(res, 404, "not_found");
+    res.json({ order: presentOrder(db, order) });
+  });
+
+  app.patch("/api/orders/:orderId", (req, res) => {
+    const user = requireUser(db, req, res);
+    if (!user) return;
+    const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(req.params.orderId);
+    const business = order && businessFor(db, user.id, order.business_id);
+    if (!order || !business) return fail(res, 404, "not_found");
+    const result = updateOrder(db, order, req.body);
+    if (result.error) return fail(res, result.status, result.error);
+    res.json({ order: presentOrder(db, result.order) });
+  });
+
+  app.post("/api/orders/:orderId/bill", (req, res) => {
+    const user = requireUser(db, req, res);
+    if (!user) return;
+    const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(req.params.orderId);
+    const business = order && businessFor(db, user.id, order.business_id);
+    if (!order || !business) return fail(res, 404, "not_found");
+    const result = billOrder(db, user, order, business, req.body, now());
+    if (result.error) return fail(res, result.status, result.error);
+    res.status(result.created ? 201 : 200).json(result.body);
+  });
+
+  app.post("/api/orders/:orderId/link", (req, res) => {
+    const user = requireUser(db, req, res);
+    if (!user) return;
+    const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(req.params.orderId);
+    const business = order && businessFor(db, user.id, order.business_id);
+    if (!order || !business) return fail(res, 404, "not_found");
+    const doc = db.prepare("SELECT * FROM documents WHERE id = ? AND business_id = ?").get(req.body.documentId, business.id);
+    if (!doc) return fail(res, 404, "not_found");
+    if (!["delivered", "picked_up", "billed"].includes(order.status)) return fail(res, 400, "not_ready");
+    if (order.document_id && order.document_id !== doc.id) return fail(res, 409, "already_billed");
+    finishOrderBill(db, order, doc);
+    res.json({ order: presentOrder(db, db.prepare("SELECT * FROM orders WHERE id = ?").get(order.id)), document: summarize(doc) });
   });
 
   app.post("/api/abuse", (req, res) => {
@@ -744,6 +820,163 @@ function todayStats(db, businessId, clock) {
     count: rows.length,
     totalPaise: rows.reduce((sum, row) => sum + row.amount_paise, 0),
   };
+}
+
+function optionalUser(db, req) {
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  return token ? userByToken(db, token) : null;
+}
+
+function orderLines(db, orderId) {
+  return db.prepare("SELECT id, name, quantity, unit, position FROM order_lines WHERE order_id = ? ORDER BY position").all(orderId);
+}
+
+function presentOrder(db, order) {
+  const business = db.prepare("SELECT id, name, type, mobile, address FROM businesses WHERE id = ?").get(order.business_id);
+  return {
+    id: order.id,
+    businessId: order.business_id,
+    number: order.number,
+    status: order.status,
+    customerName: order.customer_name,
+    customerMobile: order.customer_mobile,
+    location: order.location || "",
+    preference: order.preference,
+    customerNote: order.customer_note || "",
+    shopNote: order.shop_note || "",
+    documentId: order.document_id || "",
+    createdAt: order.created_at,
+    business: business ? { id: business.id, name: business.name, type: business.type, mobile: business.mobile || "", address: business.address || "" } : null,
+    lines: orderLines(db, order.id),
+  };
+}
+
+function orderForUser(db, user, orderId) {
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
+  if (!order) return null;
+  if (order.customer_user_id === user.id) return order;
+  if (businessFor(db, user.id, order.business_id)) return order;
+  return null;
+}
+
+function parseOrderLines(raw) {
+  if (!Array.isArray(raw)) return { lines: [] };
+  const lines = [];
+  for (const row of raw) {
+    const name = String(row?.name || "").trim().slice(0, 80);
+    if (!name) continue;
+    const quantity = Math.round(Number(row.quantity) * 1000) / 1000;
+    if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 100000) return { error: "invalid_line" };
+    lines.push({ name, quantity, unit: String(row.unit || "").trim().slice(0, 8) });
+  }
+  if (lines.length > 40) return { error: "items_required" };
+  return { lines };
+}
+
+function insertOrderLines(db, orderId, lines, start) {
+  const insert = db.prepare("INSERT INTO order_lines (id, order_id, position, name, quantity, unit) VALUES (?, ?, ?, ?, ?, ?)");
+  lines.forEach((line, index) => insert.run(id(), orderId, start + index, line.name, line.quantity, line.unit));
+}
+
+function placeOrder(db, business, body, actor) {
+  const name = String(body.customerName || actor?.name || "").trim().slice(0, 80);
+  const mobile = cleanMobile(body.customerMobile || actor?.mobile);
+  const preference = body.preference === "pickup" ? "pickup" : body.preference === "delivery" ? "delivery" : "";
+  const parsed = parseOrderLines(body.lines);
+  const note = String(body.customerNote || "").trim().slice(0, 1000);
+  if (name.length < 2) return { error: "name_required", status: 400 };
+  if (!mobile) return { error: "invalid_mobile", status: 400 };
+  if (!preference) return { error: "preference_required", status: 400 };
+  if (parsed.error) return { error: parsed.error, status: 400 };
+  if (!parsed.lines.length && !note) return { error: "order_required", status: 400 };
+  const location = String(body.location || "").trim().slice(0, 160);
+  const actorId = actor && actor.mobile === mobile ? actor.id : null;
+  const stamp = nowIso();
+  const open = db.prepare("SELECT * FROM orders WHERE business_id = ? AND customer_mobile = ? AND status = 'open'").get(business.id, mobile);
+  if (open) {
+    const count = db.prepare("SELECT COUNT(*) AS n FROM order_lines WHERE order_id = ?").get(open.id).n;
+    insertOrderLines(db, open.id, parsed.lines, count);
+    db.prepare(`UPDATE orders SET customer_name = ?, location = ?, preference = ?, customer_note = ?, customer_user_id = COALESCE(customer_user_id, ?), updated_at = ? WHERE id = ?`)
+      .run(name, location, preference, note || open.customer_note || "", actorId, stamp, open.id);
+    return { created: false, order: presentOrder(db, db.prepare("SELECT * FROM orders WHERE id = ?").get(open.id)) };
+  }
+  const orderId = id();
+  const number = nextNumber(db, business.id, "order");
+  db.prepare(`INSERT INTO orders (
+    id, business_id, customer_user_id, customer_name, customer_mobile, location, preference, number, status, customer_note, shop_note, created_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, '', ?, ?)`).run(orderId, business.id, actorId, name, mobile, location, preference, number, note, stamp, stamp);
+  insertOrderLines(db, orderId, parsed.lines, 0);
+  return { created: true, order: presentOrder(db, db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId)) };
+}
+
+function updateOrder(db, order, body) {
+  const stamp = nowIso();
+  if (Object.prototype.hasOwnProperty.call(body, "shopNote")) {
+    if (!["open", "accepted"].includes(order.status)) return { error: "not_ready", status: 400 };
+    const shopNote = String(body.shopNote || "").trim().slice(0, 280);
+    db.prepare("UPDATE orders SET shop_note = ?, updated_at = ? WHERE id = ?").run(shopNote, stamp, order.id);
+  }
+  const status = String(body.status || "");
+  const allowed = {
+    open: ["accepted", "rejected"],
+    accepted: ["delivered", "picked_up"],
+  };
+  if (status) {
+    if (!(allowed[order.status] || []).includes(status)) return { error: "not_ready", status: 400 };
+    db.prepare("UPDATE orders SET status = ?, updated_at = ? WHERE id = ?").run(status, stamp, order.id);
+  }
+  return { order: db.prepare("SELECT * FROM orders WHERE id = ?").get(order.id) };
+}
+
+function walletFromDocument(db, userId, doc) {
+  if (!doc || !userId) return;
+  const existing = db.prepare("SELECT id FROM wallet_entries WHERE user_id = ? AND idempotency_key = ?").get(userId, doc.public_token);
+  if (existing) return;
+  const business = doc.business_id ? db.prepare("SELECT * FROM businesses WHERE id = ?").get(doc.business_id) : null;
+  const view = publicView(doc, business);
+  const snapshot = { ...view, savedVersion: doc.version, confirmed: true };
+  db.prepare("INSERT INTO wallet_entries (id, user_id, source_token, origin, snapshot, idempotency_key, created_at) VALUES (?, ?, ?, 'merchant_issued', ?, ?, ?)").run(id(), userId, doc.public_token, JSON.stringify(snapshot), doc.public_token, nowIso());
+}
+
+function finishOrderBill(db, order, doc) {
+  db.prepare("UPDATE orders SET document_id = ?, status = 'billed', updated_at = ? WHERE id = ?").run(doc.id, nowIso(), order.id);
+  const matched = order.customer_user_id
+    ? db.prepare("SELECT * FROM users WHERE id = ? AND deleted_at IS NULL").get(order.customer_user_id)
+    : db.prepare("SELECT * FROM users WHERE mobile = ? AND deleted_at IS NULL").get(order.customer_mobile);
+  if (matched) {
+    if (!order.customer_user_id) db.prepare("UPDATE orders SET customer_user_id = ? WHERE id = ?").run(matched.id, order.id);
+    walletFromDocument(db, matched.id, doc);
+  }
+}
+
+function attachOrdersForMobile(db, user) {
+  const orders = db.prepare("SELECT * FROM orders WHERE customer_mobile = ? AND (customer_user_id IS NULL OR customer_user_id = '')").all(user.mobile);
+  for (const order of orders) {
+    db.prepare("UPDATE orders SET customer_user_id = ? WHERE id = ?").run(user.id, order.id);
+    if (order.document_id) walletFromDocument(db, user.id, db.prepare("SELECT * FROM documents WHERE id = ?").get(order.document_id));
+  }
+}
+
+function billOrder(db, user, order, business, body, clock) {
+  if (business.type === "transporter") return { error: "use_bilty", status: 400 };
+  if (!["delivered", "picked_up", "billed"].includes(order.status)) return { error: "not_ready", status: 400 };
+  const payment = body.paymentMode === "Udhaar" || body.paymentMode === "Credit" ? "Credit" : ["Cash", "UPI"].includes(body.paymentMode) ? body.paymentMode : "";
+  if (!payment) return { error: "payment_required", status: 400 };
+  const result = createMerchantDocument(db, user, {
+    businessId: business.id,
+    docType: "quick_bill",
+    amountPaise: body.amountPaise,
+    idempotencyKey: `order:${order.id}`,
+    customerName: order.customer_name,
+    customerMobile: order.customer_mobile,
+    paymentMode: payment,
+    note: order.number,
+  }, clock);
+  if (result.error) return result;
+  const doc = db.prepare("SELECT * FROM documents WHERE id = ?").get(result.body.document.id);
+  if (!order.document_id) finishOrderBill(db, order, doc);
+  return { created: result.created, body: { document: result.body.document, order: presentOrder(db, db.prepare("SELECT * FROM orders WHERE id = ?").get(order.id)) } };
 }
 
 function createMerchantDocument(db, user, body, clock) {

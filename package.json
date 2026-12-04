@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "concurrently -n api,web,https -c green,blue,magenta \"node server/index.mjs\" \"vite --config web/vite.config.ts\" \"node server/lan-https.mjs\"",
     "start": "node server/index.mjs",
-    "test": "node --test shared/bill.test.mjs server/privacy.test.mjs",
+    "test": "node --test shared/bill.test.mjs server/privacy.test.mjs server/orders.test.mjs",
     "build": "vite build --config web/vite.config.ts"
   },
   "dependencies": {
